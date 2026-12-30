@@ -329,4 +329,68 @@ final class ConformanceTest extends TestCase
         self::assertArrayNotHasKey('description', $capturedBodies['create_multi_product']['products'][1]);
         self::assertArrayNotHasKey('products', $capturedBodies['null_products']);
     }
+
+    public function testWebhookVerifierEnvironmentParityHelperPreservesConformance(): void
+    {
+        $now = 1700000000;
+        self::assertFalse(WebhookVerifier::inferApiKeyIsTest('pk_live_abc'));
+        self::assertFalse(WebhookVerifier::inferApiKeyIsTest('rk_live_abc'));
+        self::assertTrue(WebhookVerifier::inferApiKeyIsTest('pk_test_abc'));
+        self::assertTrue(WebhookVerifier::inferApiKeyIsTest('rk_test_abc'));
+        self::assertNull(WebhookVerifier::inferApiKeyIsTest('wgt_malformed_key'));
+        self::assertNull(WebhookVerifier::inferApiKeyIsTest(''));
+
+        self::assertFalse(WebhookVerifier::inferWebhookSecretIsTest('whsec_live_1'));
+        self::assertTrue(WebhookVerifier::inferWebhookSecretIsTest('whsec_test_1'));
+        self::assertNull(WebhookVerifier::inferWebhookSecretIsTest('whsec_generic_1'));
+
+        $verifier = new WebhookVerifier(
+            ['whsec_live_primary', 'whsec_test_secondary'],
+            300,
+            Constants::MAX_WEBHOOK_BODY_BYTES,
+            static fn(): int => $now,
+            'pk_live_merchant'
+        );
+        self::assertSame('pk_live_merchant', $verifier->getApiKey());
+        self::assertStringNotContainsString('pk_live_merchant', var_export($verifier->__debugInfo(), true));
+
+        $liveBody = '{"event_id":"evt_live_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":false}}';
+        $sigLive = WebhookVerifier::sign($liveBody, 'whsec_live_primary', $now);
+        $parsedLive = $verifier->verifyAndParseWithMatchedSecrets($liveBody, $sigLive, $now);
+        self::assertSame(['whsec_live_primary'], $parsedLive['matched_secrets']);
+        $verifier->assertEnvironmentParity($parsedLive['payload'], $parsedLive['matched_secrets']);
+
+        // Conflicting matched secret prefix whsec_test_secondary vs pk_live_merchant -> 403 environment_mismatch
+        $sigTestSecret = WebhookVerifier::sign($liveBody, 'whsec_test_secondary', $now);
+        $parsedConflict = $verifier->verifyAndParseWithMatchedSecrets($liveBody, $sigTestSecret, $now);
+        self::assertSame(['whsec_test_secondary'], $parsedConflict['matched_secrets']);
+        try {
+            $verifier->assertEnvironmentParity($parsedConflict['payload'], $parsedConflict['matched_secrets']);
+            self::fail('Expected 403 environment_mismatch on conflicting secret prefix.');
+        } catch (PaymosException $e) {
+            self::assertSame(403, $e->problem->status);
+            self::assertSame('environment_mismatch', $e->problem->code);
+        }
+
+        // Sandbox/missing/non-boolean data.is_test against pk_live_merchant -> 403 environment_mismatch
+        foreach ([
+            '{"event_id":"evt_bad_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}',
+            '{"event_id":"evt_bad_2","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1"}}',
+            '{"event_id":"evt_bad_3","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":"false"}}',
+            '{"event_id":"evt_bad_4","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":0}}',
+        ] as $badBody) {
+            $parsedBad = $verifier->verifyAndParseWithMatchedSecrets(
+                $badBody,
+                WebhookVerifier::sign($badBody, 'whsec_live_primary', $now),
+                $now
+            );
+            try {
+                $verifier->assertEnvironmentParity($parsedBad['payload'], $parsedBad['matched_secrets']);
+                self::fail('Expected 403 environment_mismatch for payload: ' . $badBody);
+            } catch (PaymosException $e) {
+                self::assertSame(403, $e->problem->status);
+                self::assertSame('environment_mismatch', $e->problem->code);
+            }
+        }
+    }
 }

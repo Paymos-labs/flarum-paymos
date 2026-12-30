@@ -68,7 +68,15 @@ final class PaymosServiceProvider extends AbstractServiceProvider
                 Constants::MAX_WEBHOOK_TOLERANCE_SECONDS
             );
 
-            return new WebhookVerifier($secrets, $tolerance);
+            $apiKey = self::readStringSetting($settings, 'paymos.api_key');
+
+            return new WebhookVerifier(
+                $secrets,
+                $tolerance,
+                Constants::MAX_WEBHOOK_BODY_BYTES,
+                null,
+                $apiKey
+            );
         });
 
         $this->container->singleton(CacheDedupStore::class, static function (Container $container): CacheDedupStore {

@@ -342,6 +342,70 @@ final class WebhookControllerTest extends TestCase
         self::assertStringNotContainsString('sk_live_redis_leak', (string) $res->getBody());
     }
 
+    public function testEnvironmentParityRejectsMismatchedMissingNonBooleanAndConflictingSecretsBeforeDedup(): void
+    {
+        $events = new IlluminateEventDispatcher();
+        $received = [];
+        $events->listen(PaymosWebhookReceived::class, static function (PaymosWebhookReceived $event) use (&$received): void {
+            $received[] = $event;
+        });
+
+        $now = 1700000000;
+        $dedup = new CacheDedupStore(new CacheRepository(new ArrayStore()), static fn(): int => $now);
+        $verifier = new WebhookVerifier(
+            ['whsec_live_primary', 'whsec_test_secondary'],
+            300,
+            Constants::MAX_WEBHOOK_BODY_BYTES,
+            static fn(): int => $now,
+            'pk_live_flarum_key'
+        );
+        $controller = new WebhookController(
+            $verifier,
+            $events,
+            $dedup,
+            604800,
+            Constants::MAX_WEBHOOK_BODY_BYTES,
+            static fn(): int => $now
+        );
+
+        $badPayloads = [
+            'sandbox_bool' => '{"event_id":"evt_fenv_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}',
+            'missing_flag' => '{"event_id":"evt_fenv_2","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_2"}}',
+            'null_flag' => '{"event_id":"evt_fenv_3","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_3","is_test":null}}',
+            'string_flag' => '{"event_id":"evt_fenv_4","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_4","is_test":"false"}}',
+            'int_flag' => '{"event_id":"evt_fenv_5","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_5","is_test":0}}',
+        ];
+
+        foreach ($badPayloads as $case => $rawBody) {
+            $sig = WebhookVerifier::sign($rawBody, 'whsec_live_primary', $now);
+            $res = $controller->handle(self::makeRequest('POST', $rawBody, ['X-Webhook-Signature' => $sig]));
+            self::assertSame(403, $res->getStatusCode(), 'Expected 403 for case ' . $case);
+            self::assertSame('application/problem+json; charset=utf-8', $res->getHeaderLine('Content-Type'));
+            self::assertSame('nosniff', $res->getHeaderLine('X-Content-Type-Options'));
+            self::assertSame('no-store', $res->getHeaderLine('Cache-Control'));
+            $problem = json_decode((string) $res->getBody(), true, 16, JSON_THROW_ON_ERROR);
+            self::assertSame('environment_mismatch', $problem['code']);
+        }
+
+        // Conflicting matched secret prefix whsec_test_secondary against pk_live_* -> 403 even with is_test=false
+        $liveBody = '{"event_id":"evt_fenv_6","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_6","status":"paid","is_test":false}}';
+        $conflictRes = $controller->handle(self::makeRequest('POST', $liveBody, [
+            'X-Webhook-Signature' => WebhookVerifier::sign($liveBody, 'whsec_test_secondary', $now),
+        ]));
+        self::assertSame(403, $conflictRes->getStatusCode());
+        self::assertSame('environment_mismatch', json_decode((string) $conflictRes->getBody(), true, 16, JSON_THROW_ON_ERROR)['code']);
+        self::assertCount(0, $received);
+        self::assertFalse($dedup->has('evt_fenv_6'));
+
+        // Valid live delivery (pk_live_* + whsec_live_primary + is_test=false) -> 200
+        $okRes = $controller->handle(self::makeRequest('POST', $liveBody, [
+            'X-Webhook-Signature' => WebhookVerifier::sign($liveBody, 'whsec_live_primary', $now),
+        ]));
+        self::assertSame(200, $okRes->getStatusCode());
+        self::assertCount(1, $received);
+        self::assertTrue($dedup->has('evt_fenv_6'));
+    }
+
     /**
      * @param array<string, string|list<string>> $headers
      */
