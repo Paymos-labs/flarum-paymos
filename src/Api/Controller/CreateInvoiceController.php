@@ -65,7 +65,8 @@ final class CreateInvoiceController implements RequestHandlerInterface
 
         try {
             $actor = RequestUtil::getActor($request);
-            if (!$actor->isAdmin()) {
+            $isAdmin = $actor->isAdmin();
+            if (!$isAdmin) {
                 $actor->assertCan('paymos.createInvoices');
             }
         } catch (PermissionDeniedException) {
@@ -84,6 +85,20 @@ final class CreateInvoiceController implements RequestHandlerInterface
             )->toResponse();
         }
 
+        $actorId = '';
+        if (!$isAdmin) {
+            $rawActorId = isset($actor->id) ? $actor->id : null;
+            $actorId = (is_int($rawActorId) || is_string($rawActorId)) ? trim((string) $rawActorId) : '';
+            if ($actor->isGuest() || $actorId === '' || $actorId === '0') {
+                return ProblemDetails::fromCode(
+                    403,
+                    'actor_identity_required',
+                    'Forbidden',
+                    'An authenticated user identity is required to create a Paymos invoice.'
+                )->toResponse();
+            }
+        }
+
         $payload = self::extractRequestBody($request);
         if ($payload instanceof ProblemDetails) {
             return $payload->toResponse();
@@ -96,8 +111,94 @@ final class CreateInvoiceController implements RequestHandlerInterface
             }
         }
 
+        if (!$isAdmin) {
+            if (array_key_exists('customer_fee_percent', $params) && $params['customer_fee_percent'] !== null) {
+                return ProblemDetails::fromCode(
+                    403,
+                    'forbidden_customer_fee_percent',
+                    'Forbidden',
+                    'Only administrators may override customer_fee_percent.',
+                    null,
+                    'customer_fee_percent'
+                )->toResponse();
+            }
+
+            if (array_key_exists('client_id', $params) && $params['client_id'] !== null) {
+                if (!is_string($params['client_id']) || (trim($params['client_id']) !== '' && trim($params['client_id']) !== $actorId)) {
+                    return ProblemDetails::fromCode(
+                        403,
+                        'forbidden_client_id',
+                        'Forbidden',
+                        'client_id must match the authenticated user.',
+                        null,
+                        'client_id'
+                    )->toResponse();
+                }
+            }
+            $params['client_id'] = $actorId;
+
+            if (array_key_exists('external_order_id', $params) && is_string($params['external_order_id'])) {
+                $trimmedOrderId = trim($params['external_order_id']);
+                if (
+                    $trimmedOrderId !== ''
+                    && WebhookVerifier::isValidUtf8($trimmedOrderId)
+                    && preg_match('/[\x00-\x1F\x7F]/', $trimmedOrderId) !== 1
+                    && !str_starts_with($trimmedOrderId, 'wgt_')
+                ) {
+                    $prefix = 'flarum-u' . $actorId . '-';
+                    if (!str_starts_with($trimmedOrderId, $prefix)) {
+                        $params['external_order_id'] = self::clampUtf16($prefix . $trimmedOrderId, 128);
+                    } else {
+                        $params['external_order_id'] = $trimmedOrderId;
+                    }
+                }
+            }
+        }
+
         try {
             $client = $this->clientFactory->create();
+        } catch (PaymosException $exception) {
+            return $exception->problem->toResponse();
+        } catch (\Throwable) {
+            return ProblemDetails::fromCode(
+                500,
+                'server',
+                'Internal Server Error',
+                'Failed to create Paymos invoice.'
+            )->toResponse();
+        }
+
+        if (!$isAdmin) {
+            $defaultProjectId = $client->getDefaultProjectId();
+            if (array_key_exists('project_id', $params) && $params['project_id'] !== null) {
+                if (!is_string($params['project_id'])) {
+                    return ProblemDetails::fromCode(
+                        403,
+                        'forbidden_project_id',
+                        'Forbidden',
+                        'Only administrators may override project_id.',
+                        null,
+                        'project_id'
+                    )->toResponse();
+                }
+                $providedProjectId = trim($params['project_id']);
+                if ($providedProjectId !== '' && ($defaultProjectId === '' || $providedProjectId !== $defaultProjectId)) {
+                    return ProblemDetails::fromCode(
+                        403,
+                        'forbidden_project_id',
+                        'Forbidden',
+                        'Only administrators may override project_id.',
+                        null,
+                        'project_id'
+                    )->toResponse();
+                }
+            }
+            if ($defaultProjectId !== '') {
+                $params['project_id'] = $defaultProjectId;
+            }
+        }
+
+        try {
             $invoice = $client->createInvoice($params);
         } catch (PaymosException $exception) {
             return $exception->problem->toResponse();
@@ -206,6 +307,22 @@ final class CreateInvoiceController implements RequestHandlerInterface
         }
 
         return $bytesRead > $maxBytes ? null : $buffer;
+    }
+
+    private static function clampUtf16(string $value, int $maxUnits): string
+    {
+        $clamped = Constants::safeSubstr($value, $maxUnits);
+        while ($clamped !== '' && Constants::utf16Length($clamped) > $maxUnits) {
+            if (function_exists('mb_strlen')) {
+                $len = mb_strlen($clamped, 'UTF-8');
+            } else {
+                $matched = preg_match_all('/./us', $clamped);
+                $len = $matched === false ? strlen($clamped) : $matched;
+            }
+            $clamped = Constants::safeSubstr($clamped, max(0, $len - 1));
+        }
+
+        return rtrim($clamped);
     }
 
     /**

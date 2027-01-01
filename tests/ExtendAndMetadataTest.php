@@ -356,6 +356,7 @@ final class ExtendAndMetadataTest extends TestCase
                 }
             }
         };
+        $permittedUser->id = 42;
         $regularUser = new class extends User {
             public function isAdmin(): bool
             {

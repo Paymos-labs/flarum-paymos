@@ -218,6 +218,11 @@ final class Client
         return $this->baseUrl;
     }
 
+    public function getDefaultProjectId(): string
+    {
+        return $this->defaultProjectId;
+    }
+
     public function hasCredentials(): bool
     {
         return $this->apiKey !== '' && $this->apiSecret !== '';
